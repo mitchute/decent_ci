@@ -33,7 +33,7 @@ class CleanupDummyBranch
 end
 
 class CleanupDummyClient
-  attr_reader :deleted_files, :branch_pages
+  attr_reader :deleted_files, :branch_pages, :last_response
 
   def initialize(result_branch_name)
     @result_file = CleanupDummyItem.new('file', '_posts/UCRM/result.html', 'result-sha')
@@ -62,25 +62,21 @@ class CleanupDummyClient
     )
   end
 
-  def branches(_repository, options)
-    @branch_pages << options[:page]
-
-    case options[:page]
-    when 1
+  def get(path, options)
+    @last_response = OpenStruct.new(:rels => {})
+    case File.basename(path)
+    when 'branches'
+      @branch_pages << 1
+      @last_response.rels[:next] = OpenStruct.new(:href => "#{path}?page=2")
       (1..options[:per_page]).map { |i| CleanupDummyBranch.new("old-branch-#{i}") }
-    when 2
+    when 'branches?page=2'
+      @branch_pages << 2
       [CleanupDummyBranch.new(@result_branch_name)]
-    else
+    when 'releases', 'pulls'
       []
+    else
+      raise "Unexpected request #{path}"
     end
-  end
-
-  def releases(_repository, options)
-    options[:page] == 1 ? [] : []
-  end
-
-  def pull_requests(_repository, options)
-    options[:page] == 1 ? [] : []
   end
 
   def delete_contents(_repository, path, _message, _sha)
@@ -90,20 +86,30 @@ end
 
 describe 'Cleanup Testing' do
   context 'when calling clean_up' do
-    it 'does not delete branch results when the branch appears after the first GitHub page' do
-      branch_name = 'update-csv-rvi-mvi'
-      client = CleanupDummyClient.new(branch_name)
-
-      limits = {
+    let(:client) { CleanupDummyClient.new('update-csv-rvi-mvi') }
+    let(:limits) do
+      {
         'history_total_file_limit' => 5000,
         'history_long_running_branch_names' => ['develop', 'master'],
         'history_feature_branch_file_limit' => 5,
         'history_long_running_branch_file_limit' => 20
       }
+    end
 
+    it 'does not delete branch results when the branch appears after the first GitHub page' do
       clean_up(client, 'NatLabRockies/EnergyPlus', 'Myoldmopar/EnergyPlusBuildResults', '_posts', 30, limits)
 
       expect(client.branch_pages).to eql [1, 2]
+      expect(client.deleted_files).to be_empty
+    end
+
+    it 'aborts cleanup before any deletion if a later listing page is missing' do
+      allow(client).to receive(:get).and_call_original
+      allow(client).to receive(:get).with('repos/NatLabRockies/EnergyPlus/branches?page=2', {}).and_return(nil)
+
+      expect {
+        clean_up(client, 'NatLabRockies/EnergyPlus', 'Myoldmopar/EnergyPlusBuildResults', '_posts', 30, limits)
+      }.to raise_error(RuntimeError, /Expected a GitHub results page/)
       expect(client.deleted_files).to be_empty
     end
   end

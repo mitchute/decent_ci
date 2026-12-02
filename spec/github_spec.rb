@@ -37,6 +37,42 @@ def eof_function
 end
 
 describe 'GitHub Testing' do
+  it 'follows each next link once even when Octokit auto-pagination is enabled' do
+    pages = []
+    first = '/repos/org/repo/pulls?state=open&per_page=100'
+    following = "#{first}&page=2"
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.get(first) do
+        pages << 1
+        [200, { 'Content-Type' => 'application/json', 'Link' => %(<https://api.github.com#{following}>; rel="next") }, '[1]']
+      end
+      stub.get(following) do
+        pages << 2
+        [200, { 'Content-Type' => 'application/json' }, '[2]']
+      end
+    end
+    middleware = Faraday::RackBuilder.new { |builder| builder.adapter :test, stubs }
+    client = Octokit::Client.new(:auto_paginate => true, :middleware => middleware)
+    expect(github_query_all_pages(client, 'org/repo', 'pulls', :state => 'open')).to eq([1, 2])
+    expect(pages).to eq([1, 2])
+  end
+
+  it 'does not replay a write if the reply is lost' do
+    attempts = 0
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.put('/repos/org/repo/contents/result') do
+        attempts += 1
+        raise Faraday::TimeoutError, 'reply lost'
+      end
+    end
+    client = github_client('test')
+    client.middleware.adapter :test, stubs
+    expect {
+      github_write(client) { client.create_contents('org/repo', 'result', 'build result', 'pending') }
+    }.to raise_error(Faraday::TimeoutError)
+    expect(attempts).to eq(1)
+  end
+
   context 'when calling github_query' do
     it 'should yield whatever pass in for quick results' do
       quick_response = github_query(nil) { 3.14 }

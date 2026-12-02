@@ -88,7 +88,7 @@ describe 'CMake Testing' do
       response = cmake_build(compiler,src_dir, build_dir, regression_dir, regression_baseline, args)
       expect(response).to be_truthy
     end
-    it 'should expand home directory prefixes in cmake PATH flags' do
+    it 'passes each expanded CMake PATH flag as one shell argument' do
       observed_commands = []
       allow_any_instance_of(Runners).to receive(:run_scripts) do |_, _, commands, _|
         observed_commands.concat(commands)
@@ -98,7 +98,9 @@ describe 'CMake Testing' do
       @client = Octokit::Client.new(:access_token => 'abc')
       @config = load_configuration('spec/resources', 'abc', false)
       compiler = @config.compilers.first
+      allow(Dir).to receive(:home).and_return('/Users/CI Worker')
       compiler[:cmake_extra_flags] = '-DPython_ROOT_DIR:PATH=~/.pyenv/versions/3.12.2/ -DSOME_FLAG:BOOL=ON'
+      compiler[:release_build_cmake_extra_flags] = '-DReleaseDir:PATH="~/Release Files" "-DToolDir:PATH=~/Tool Files"'
       src_dir = Dir.mktmpdir
       build_dir = File.join(src_dir, 'build')
       regression_dir = nil
@@ -107,8 +109,10 @@ describe 'CMake Testing' do
       args = CMakeBuildArgs.new('Debug', 'thisDeviceIDHere', true)
       response = cmake_build(compiler, src_dir, build_dir, regression_dir, regression_baseline, args)
       expect(response).to be_truthy
-      expect(observed_commands.first).to include("-DPython_ROOT_DIR:PATH=#{Dir.home}/.pyenv/versions/3.12.2/")
-      expect(observed_commands.first).not_to include('-DPython_ROOT_DIR:PATH=~/.pyenv/versions/3.12.2/')
+      expect(Shellwords.split(observed_commands.first)).to include(
+        "-DPython_ROOT_DIR:PATH=#{Dir.home}/.pyenv/versions/3.12.2/",
+        "-DReleaseDir:PATH=#{Dir.home}/Release Files", "-DToolDir:PATH=#{Dir.home}/Tool Files", '-DSOME_FLAG:BOOL=ON'
+      )
     end
   end
   context 'when calling cmake_test' do

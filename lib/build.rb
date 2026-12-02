@@ -24,7 +24,7 @@ class Build
   attr_accessor :potential_builds
 
   def initialize(token, repository, max_age)
-    @client = Octokit::Client.new(:access_token => token)
+    @client = github_client(token)
     @token = token
     @repository = repository
     @user = github_query(@client) { @client.user }
@@ -35,17 +35,7 @@ class Build
   end
 
   def query_branches
-    branches = []
-    page = 1
-    loop do
-      page_branches = github_query(@client) { @client.branches(@repository, :per_page => 100, :page => page) }
-      break if page_branches.nil? || page_branches.empty?
-
-      branches.concat(page_branches)
-      break if page_branches.length < 100
-
-      page += 1
-    end
+    branches = github_query_all_pages(@client, @repository, 'branches')
 
     branches.each do |b|
       if b.name.include?('#')
@@ -92,7 +82,7 @@ class Build
   # been built as a branch
   def query_pull_requests
     # This line is where we want to add :accept => 'application/vnd.github.shadow-cat-preview+json' for draft PRs
-    pull_requests = github_query(@client) { @client.pull_requests(@repository, :state => 'open', :per_page => 50) }
+    pull_requests = github_query_all_pages(@client, @repository, 'pulls', :state => 'open')
 
     @pull_request_details = []
 
@@ -121,6 +111,10 @@ class Build
         $logger.info("Skipping potential PR (#{p.number}): #{e} #{e.backtrace}")
       end
     end
+  end
+
+  def post_pull_request_reminders(test_mode)
+    @pull_request_details.each { |detail| post_pull_request_reminder(detail, test_mode) }
   end
 
   def get_regression_base(t_potential_build)
@@ -163,7 +157,7 @@ machine_ip: #{Socket.ip_address_list.find { |ai| ai.ipv4? && !ai.ipv4_loopback? 
 
       HEADER
 
-    response = github_query(@client) do
+    response = github_write(@client) do
       @client.create_contents(
         results_repo,
         "#{results_path}/#{dateprefix}-DailyTaskRun",
@@ -188,6 +182,26 @@ machine_ip: #{Socket.ip_address_list.find { |ai| ai.ipv4? && !ai.ipv4_loopback? 
   end
 
   private
+
+  def post_pull_request_reminder(detail, test_mode)
+    return unless detail[:aging_pull_requests_notification].to_s.strip.casecmp('true').zero?
+
+    threshold = detail[:aging_pull_requests_numdays].to_s.strip
+    unless /\A[0-9]+\z/.match?(threshold)
+      $logger.warn("Skipping reminder for PR ##{detail[:id]}: invalid aging_pull_requests_numdays #{threshold.inspect}")
+      return
+    end
+
+    days = (DateTime.now - DateTime.parse(detail[:last_updated].to_s)).round
+    return if days < threshold.to_i
+
+    mentions = detail[:notification_users].map { |user| "@#{user}" }
+    message = (mentions << "it has been #{days} days since this pull request was last updated.").join(' ')
+    $logger.info("Reminder for PR ##{detail[:id]}: #{message}")
+    github_write(@client) { @client.add_comment(detail[:repo], detail[:id], message) } unless test_mode
+  rescue => e
+    $logger.error("Unable to post reminder for PR ##{detail[:id]}: #{e}")
+  end
 
   def pull_request_detail(pull_request, issue, config)
     owner = issue.assignee&.login

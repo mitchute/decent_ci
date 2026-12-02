@@ -11,6 +11,7 @@ require 'fileutils'
 require 'ostruct'
 require 'yaml'
 require 'base64'
+require_relative 'lib/github'
 
 
 def count_files(client, results_repository, results_path)
@@ -28,24 +29,6 @@ def count_files(client, results_repository, results_path)
   }
 
   file_count
-end
-
-def github_query_all_pages(client)
-  items = []
-  page = 1
-  per_page = 100
-
-  loop do
-    page_items = github_query(client) { yield(per_page, page) }
-    break if page_items.nil? || page_items.empty?
-
-    items.concat(page_items)
-    break if page_items.length < per_page
-
-    page += 1
-  end
-
-  items
 end
 
 def clean_up(client, repository, results_repository, results_path, age_limit, limits)
@@ -68,9 +51,9 @@ def clean_up(client, repository, results_repository, results_path, age_limit, li
     logger.info("Total file limits reached, long running branch names: '#{branches}', feature branch file limit: '#{feature_branch_limit}', long running branch file limit: '#{long_running_branch_limit}'")
   end
 
-  _branches = github_query_all_pages(client) { |per_page, page| client.branches(repository, :per_page => per_page, :page => page) }
-  _releases = github_query_all_pages(client) { |per_page, page| client.releases(repository, :per_page => per_page, :page => page) }
-  _pull_requests = github_query_all_pages(client) { |per_page, page| client.pull_requests(repository, :state=>"open", :per_page => per_page, :page => page) }
+  _branches = github_query_all_pages(client, repository, 'branches')
+  _releases = github_query_all_pages(client, repository, 'releases')
+  _pull_requests = github_query_all_pages(client, repository, 'pulls', :state => 'open')
 
   clean_up_impl(client, repository, results_repository, results_path, age_limit,
                       limit_reached, branches, feature_branch_limit, long_running_branch_limit, _branches, _releases, _pull_requests)
@@ -256,7 +239,7 @@ def clean_up_impl(client, repository, results_repository, results_path, age_limi
   files_for_deletion.each { |file|
     logger.info("Deleting results file: #{file.path}. Source branch #{file_branch[file.path]} removed, or file too old")
     begin
-      github_query(client) { client.delete_contents(results_repository, file.path, "Source branch #{file_branch[file.path]} removed. Deleting results.", file.sha) }
+      github_write(client) { client.delete_contents(results_repository, file.path, "Source branch #{file_branch[file.path]} removed. Deleting results.", file.sha) }
     rescue => e
       logger.error("Error deleting file: #{file.path} for branch #{file_branch[file.path]} message: #{e}")
     end

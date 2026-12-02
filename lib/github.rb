@@ -23,6 +23,21 @@ def transient_github_error?(error)
   false
 end
 
+def github_client(token)
+  middleware = Octokit.middleware.dup
+  # Octokit's optional HTTP retry middleware also replays PUT and DELETE by default.
+  retry_handler = if defined?(Faraday::Request::Retry)
+                    Faraday::Request::Retry
+                  elsif defined?(Faraday::Retry::Middleware)
+                    Faraday::Retry::Middleware
+                  end
+  if retry_handler && middleware.handlers.include?(retry_handler)
+    exceptions = retry_handler::DEFAULT_EXCEPTIONS + [Octokit::ServerError]
+    middleware.swap(retry_handler, retry_handler, methods: %i[get head options], exceptions: exceptions)
+  end
+  Octokit::Client.new(:access_token => token, :middleware => middleware)
+end
+
 def github_check_rate_limit(headers)
   rate_limit = headers['x-ratelimit-limit'].to_i
   rate_limit_remaining = headers['x-ratelimit-remaining'].to_i
@@ -46,7 +61,31 @@ def github_check_rate_limit(headers)
   rate_limit_reset - rate_limit_current_time # return seconds until next reset
 end
 
-def github_query(client, num_retries = 2)
+def github_query_all_pages(client, repository, resource, options = {})
+  path = "#{Octokit::Repository.path(repository)}/#{resource}"
+  params = options.merge(:per_page => 100)
+  items = []
+
+  # A single GET leaves pagination to this loop even when Octokit auto-pagination is enabled.
+  loop do
+    page = github_query(client) { client.get(path, params) }
+    raise "Expected a GitHub results page for #{path}" unless page.is_a?(Array)
+
+    items.concat(page)
+    next_page = client.last_response.rels[:next]
+    return items unless next_page
+
+    path = next_page.href
+    params = {}
+  end
+end
+
+def github_write(client, &operation)
+  # A transport failure can arrive after GitHub has already committed a write.
+  github_query(client, retry_transport: false, &operation)
+end
+
+def github_query(client, num_retries = 2, retry_transport: true)
   count = 0
   loop do
     begin
@@ -83,7 +122,7 @@ def github_query(client, num_retries = 2)
 
       sleep(time_to_sleep) if time_to_sleep.positive?
     rescue => e
-      raise unless transient_github_error?(e)
+      raise unless retry_transport && transient_github_error?(e)
 
       count += 1
 
