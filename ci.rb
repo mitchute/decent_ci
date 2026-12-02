@@ -210,39 +210,7 @@ did_any_builds = false
       end
     }
 
-    if did_daily_task
-      b.pull_request_details.each {|d|
-
-        $logger.debug "PullRequestDetail: #{d}"
-
-        days = (DateTime.now - DateTime.parse(d[:last_updated].to_s)).round
-
-        references = ""
-
-        d[:notification_users].each {|u|
-          references += "@#{u} "
-        }
-
-        message_to_post = "#{references}it has been #{days} days since this pull request was last updated."
-
-        $logger.debug "Message: #{message_to_post}"
-
-        if days >= d[:aging_pull_requests_numdays]
-          if d[:aging_pull_requests_notification]
-            $logger.info "Posting Message: #{message_to_post} to issue #{d[:id]}"
-            if !test_mode
-              b.client.add_comment(d[:repo], d[:id], message_to_post)
-            else
-              $logger.info "Not actually posting pull request, test mode"
-            end
-          else
-            $logger.info "Not posting pull request age message, posting is disabled for this branch"
-          end
-        else
-          $logger.info "Not posting pull request age message, only post every #{d[:aging_pull_requests_numdays]} days"
-        end
-      }
-    end
+    b.post_pull_request_reminders(test_mode) if did_daily_task
 
     # loop over each potential build
     b.potential_builds.each {|p|
@@ -295,8 +263,7 @@ did_any_builds = false
                   $logger.info "Removing pre-existing baseline directory (#{regression_base.this_src_dir})"
                   FileUtils.rm_rf(regression_base.this_src_dir)
                 end
-                $logger.info "Beginning regression baseline (#{regression_base.descriptive_string}) build for #{compiler[:name]} - #{p.descriptive_string}"
-                regression_base.do_build compiler, nil
+                $logger.info "Beginning regression baseline (#{regression_base.descriptive_string}) build and test for #{compiler[:name]} - #{p.descriptive_string}"
                 regression_base.do_test compiler, nil
               end
 

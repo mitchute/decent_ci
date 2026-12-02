@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'runners'
+require 'shellwords'
 
 # simple data class for passing args into cmake_build
 class CMakeBuildArgs
@@ -17,17 +18,32 @@ end
 module CMake
   include Runners
 
+  def cmake_expand_path_flags(flags)
+    return '' if flags.nil?
+
+    flags.gsub(%r{(?<!\S)(["']?)-D[^=\s"']+:PATH=(["']?)~(?=/)}) do |prefix|
+      quote = Regexp.last_match(1) + Regexp.last_match(2)
+      home = if Gem.win_platform?
+               quote == '"' ? Dir.home : %("#{Dir.home}")
+             else
+               # Leave any surrounding quotes while inserting a shell-escaped path, then reopen them.
+               "#{quote}#{Shellwords.escape(Dir.home)}#{quote}"
+             end
+      prefix.chop + home
+    end
+  end
+
   def cmake_build(compiler, src_dir, build_dir, regression_dir, regression_baseline, cmake_build_args)
     FileUtils.mkdir_p build_dir
 
-    cmake_flags = "#{compiler[:cmake_extra_flags]} -DDEVICE_ID:STRING=\"#{cmake_build_args.this_device_id}\""
+    cmake_flags = "#{cmake_expand_path_flags(compiler[:cmake_extra_flags])} -DDEVICE_ID:STRING=\"#{cmake_build_args.this_device_id}\""
 
     compiler_extra_flags = compiler[:compiler_extra_flags]
     compiler_extra_flags = '' if compiler_extra_flags.nil?
 
     if cmake_build_args.is_release
       extra_flags = compiler[:release_build_cmake_extra_flags]
-      cmake_flags = "#{cmake_flags} #{extra_flags}" unless extra_flags.nil?
+      cmake_flags = "#{cmake_flags} #{cmake_expand_path_flags(extra_flags)}" unless extra_flags.nil?
     end
 
     if compiler[:cc_bin].nil?

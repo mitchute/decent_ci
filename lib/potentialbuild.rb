@@ -11,7 +11,9 @@ require 'fileutils'
 require 'ostruct'
 require 'yaml'
 require 'base64'
+require 'digest/sha1'
 require 'socket'
+require 'securerandom'
 
 require_relative 'codemessage'
 require_relative 'testresult'
@@ -34,9 +36,9 @@ class PotentialBuild
   attr_accessor :test_run, :failure
 
   def initialize(client, token, repository, tag_name, commit_sha, branch_name, author, release_url, release_assets, # rubocop:disable Metrics/ParameterLists
-                 pull_id, pr_base_repository, pr_base_ref)
+                 pull_id, pr_base_repository, pr_base_ref, &on_configuration_loaded)
     @client = client
-    @config = load_configuration(repository, (tag_name.nil? ? commit_sha : tag_name), !release_url.nil?)
+    @config = load_configuration(repository, (tag_name.nil? ? commit_sha : tag_name), !release_url.nil?, &on_configuration_loaded)
     @config.repository_name = github_query(@client) { @client.repo(repository).name }
     @config.repository = repository
     @config.token = token
@@ -339,6 +341,7 @@ class PotentialBuild
   end
 
   def next_build
+    @results_document_sha = nil
     @package_locations = nil
     @test_results = nil
     @test_messages = []
@@ -562,7 +565,7 @@ class PotentialBuild
     $logger.error("Deleting existing asset_url and trying again #{asset_url}")
     @package_results << CodeMessage.new('CMakeLists.txt', 1, 0, 'warning', "Error attempting to upload release asset, deleting and trying again. #{asset_url}\nDuring attempt #{try_num}")
     begin
-      github_query(@client) { @client.delete_release_asset(asset_url) }
+      github_write(@client) { @client.delete_release_asset(asset_url) }
     rescue
       $logger.error("Error deleting failed asset, continuing to next try #{e}")
       @package_results << CodeMessage.new('CMakeLists.txt', 1, 0, 'warning', "Error attempting to delete failed release asset upload.\nDuring attempt #{try_num}\nRelease asset #{e}")
@@ -742,6 +745,8 @@ class PotentialBuild
       'valgrind_counters_total_indirect_jump_misses' => valgrind_counters_total_indirect_jump_misses
     }
 
+    # Distinguish this claim from another runner creating the same pending path.
+    yaml_data['run_id'] = SecureRandom.uuid if pending
     yaml_data.merge!(perf_counters)
 
     json_data = {
@@ -898,68 +903,53 @@ class PotentialBuild
       File.open("#{@dateprefix}-COMMENT-#{results_file_name compiler}", 'w+') { |f| f.write(github_document) }
 
     else
-      begin
-        if pending
-          $logger.info('Posting pending results file')
-          response = github_query(@client) do
-            @client.create_contents(
-              @config.results_repository,
-              "#{@config.results_path}/#{this_branch_folder}/#{@dateprefix}-#{results_file_name compiler}",
-              "#{Socket.gethostname}: Commit initial build results file: #{@dateprefix}-#{results_file_name compiler}",
-              json_document
-            )
-          end
-
-          $logger.debug("Results document sha set: #{response.content.sha}")
-          @results_document_sha = response.content.sha
-        else
-          raise 'Error, no prior results document sha set' if @results_document_sha.nil?
-
-          $logger.info("Updating contents with sha #{@results_document_sha}")
-          github_query(@client) do
-            @client.update_contents(
-              @config.results_repository,
-              "#{@config.results_path}/#{this_branch_folder}/#{@dateprefix}-#{results_file_name compiler}",
-              "#{Socket.gethostname}: Commit final build results file: #{@dateprefix}-#{results_file_name compiler}",
-              @results_document_sha,
-              json_document
-            )
-          end
-        end
-      rescue => e
-        $logger.error "Error creating / updating results contents file: #{e}"
-        raise e
-      end
+      @results_document_sha = publish_results_file(compiler, pending, json_document)
 
       if !pending && @config.post_results_comment
         if !@commit_sha.nil? && @repository == @config.repository
-          github_query(@client) { @client.create_commit_comment(@config.repository, @commit_sha, github_document) }
+          github_write(@client) { @client.create_commit_comment(@config.repository, @commit_sha, github_document) }
         elsif !@pull_id.nil?
-          github_query(@client) { @client.add_comment(@config.repository, @pull_id, github_document) }
+          github_write(@client) { @client.add_comment(@config.repository, @pull_id, github_document) }
         end
       end
 
       if !@commit_sha.nil? && @config.post_results_status
-        if @pull_request_base_repository.nil?
-          github_query(@client) do
-            @client.create_status(
-              @config.repository,
-              @commit_sha,
-              github_status,
-              :context => device_id(compiler), :target_url => "#{@config.results_base_url}/#{build_base_name compiler}.html", :description => github_status_message
-            )
-          end
-        else
-          github_query(@client) do
-            @client.create_status(
-              @pull_request_base_repository,
-              @commit_sha,
-              github_status,
-              :context => device_id(compiler), :target_url => "#{@config.results_base_url}/#{build_base_name compiler}.html", :description => github_status_message
-            )
-          end
+        github_write(@client) do
+          @client.create_status(
+            @pull_request_base_repository || @config.repository,
+            @commit_sha,
+            github_status,
+            :context => device_id(compiler), :target_url => "#{@config.results_base_url}/#{build_base_name compiler}.html", :description => github_status_message
+          )
         end
       end
     end
+  end
+
+  private
+
+  def publish_results_file(compiler, pending, document)
+    name = "#{@dateprefix}-#{results_file_name compiler}"
+    path = "#{@config.results_path}/#{this_branch_folder}/#{name}"
+    repo = @config.results_repository
+    response = github_write(@client) do
+      if pending
+        @client.create_contents(repo, path, "#{Socket.gethostname}: Commit initial build results file: #{name}", document)
+      else
+        raise 'Error, no prior results document sha set' if @results_document_sha.nil?
+
+        @client.update_contents(repo, path, "#{Socket.gethostname}: Commit final build results file: #{name}", @results_document_sha, document)
+      end
+    end
+    response.content.sha
+  rescue => e
+    raise unless transient_github_error?(e)
+
+    # The Git blob SHA identifies the exact bytes, even when the API omits a large file's contents.
+    expected_sha = Digest::SHA1.hexdigest("blob #{document.bytesize}\0".b + document.b)
+    existing = github_query(@client) { @client.content(repo, :path => path, :accept => 'application/vnd.github.object+json') }
+    raise e unless existing.sha == expected_sha
+
+    existing.sha
   end
 end

@@ -37,6 +37,52 @@ describe 'PotentialBuild Testing' do
       PotentialBuild.new(client, token, repo, tag_name, commit_sha, branch_name, author, release_url, release_assets, pull_id, pr_base_repo, pr_base_ref)
     end
   end
+  context 'when a results-file write loses its reply' do
+    let(:client) { Octokit::Client.new(:access_token => 'abc') }
+    let(:build) { PotentialBuild.new(client, '', 'spec/resources', nil, 'abc', 'feature', 'author', nil, nil, nil, nil, nil) }
+    let(:compiler) { build.compilers.first }
+
+    before do
+      allow(client).to receive(:content).and_return([PotentialBuildNamedDummy.new('.decent_ci.yaml')])
+      allow(client).to receive(:repo).and_return(PotentialBuildDummyRepo.new)
+      build.configuration.results_repository = 'org/results'
+      build.configuration.results_path = '_posts'
+      build.configuration.post_results_status = false
+      build.configuration.post_results_comment = false
+    end
+
+    it 'verifies the pending and final documents without replaying either write' do
+      path = nil
+      pending_sha = nil
+      expect(client).to receive(:create_contents).once do |repo, created_path, _message, document|
+        path = created_path
+        pending_sha = Open3.capture2('git', 'hash-object', '--stdin', :stdin_data => document).first.strip
+        allow(client).to receive(:content).with(repo, hash_including(:path => path)).and_return(double(:sha => pending_sha))
+        raise EOFError
+      end
+      build.post_results(compiler, true)
+      expect(client).to receive(:update_contents).with('org/results', path, anything, pending_sha, anything).once do |repo, _, _, _, document|
+        final_sha = Open3.capture2('git', 'hash-object', '--stdin', :stdin_data => document).first.strip
+        allow(client).to receive(:content).with(repo, hash_including(:path => path)).and_return(double(:sha => final_sha))
+        raise EOFError
+      end
+      build.post_results(compiler, false)
+    end
+
+    it 'rejects an otherwise identical pending document from a different run' do
+      allow(SecureRandom).to receive(:uuid).and_return('this-run')
+      expect(client).to receive(:create_contents).once do |repo, path, _message, document|
+        expect(document).to include('this-run')
+        other_document = document.gsub('this-run', 'other-run')
+        other_sha = Open3.capture2('git', 'hash-object', '--stdin', :stdin_data => other_document).first.strip
+        allow(client).to receive(:content).with(repo, hash_including(:path => path)).and_return(double(:sha => other_sha))
+        raise EOFError
+      end
+      expect { build.post_results(compiler, true) }.to raise_error(EOFError)
+      expect(client).not_to receive(:update_contents)
+      expect { build.post_results(compiler, false) }.to raise_error(/no prior results document sha/)
+    end
+  end
   context 'when calling checkout' do
     before do
       expect_any_instance_of(ResultsProcessor).to receive(:run_scripts).with(anything, instance_of(Array)).and_return(['stdout', 'stderr', 0])

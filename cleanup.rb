@@ -11,6 +11,7 @@ require 'fileutils'
 require 'ostruct'
 require 'yaml'
 require 'base64'
+require_relative 'lib/github'
 
 
 def count_files(client, results_repository, results_path)
@@ -50,10 +51,9 @@ def clean_up(client, repository, results_repository, results_path, age_limit, li
     logger.info("Total file limits reached, long running branch names: '#{branches}', feature branch file limit: '#{feature_branch_limit}', long running branch file limit: '#{long_running_branch_limit}'")
   end
 
-  # todo properly handle paginated results from github
-  _branches = github_query(client) { client.branches(repository, :per_page => 200) }
-  _releases = github_query(client) { client.releases(repository, :per_page => 200) }
-  _pull_requests = github_query(client) { client.pull_requests(repository, :state=>"open", :per_page => 50) }
+  _branches = github_query_all_pages(client, repository, 'branches')
+  _releases = github_query_all_pages(client, repository, 'releases')
+  _pull_requests = github_query_all_pages(client, repository, 'pulls', :state => 'open')
 
   clean_up_impl(client, repository, results_repository, results_path, age_limit,
                       limit_reached, branches, feature_branch_limit, long_running_branch_limit, _branches, _releases, _pull_requests)
@@ -239,7 +239,7 @@ def clean_up_impl(client, repository, results_repository, results_path, age_limi
   files_for_deletion.each { |file|
     logger.info("Deleting results file: #{file.path}. Source branch #{file_branch[file.path]} removed, or file too old")
     begin
-      github_query(client) { client.delete_contents(results_repository, file.path, "Source branch #{file_branch[file.path]} removed. Deleting results.", file.sha) }
+      github_write(client) { client.delete_contents(results_repository, file.path, "Source branch #{file_branch[file.path]} removed. Deleting results.", file.sha) }
     rescue => e
       logger.error("Error deleting file: #{file.path} for branch #{file_branch[file.path]} message: #{e}")
     end
@@ -247,4 +247,3 @@ def clean_up_impl(client, repository, results_repository, results_path, age_limi
 
   true
 end
-

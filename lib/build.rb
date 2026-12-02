@@ -24,7 +24,7 @@ class Build
   attr_accessor :potential_builds
 
   def initialize(token, repository, max_age)
-    @client = Octokit::Client.new(:access_token => token)
+    @client = github_client(token)
     @token = token
     @repository = repository
     @user = github_query(@client) { @client.user }
@@ -35,8 +35,7 @@ class Build
   end
 
   def query_branches
-    # TODO: properly handle paginated results from github
-    branches = github_query(@client) { @client.branches(@repository, :per_page => 100) }
+    branches = github_query_all_pages(@client, @repository, 'branches')
 
     branches.each do |b|
       if b.name.include?('#')
@@ -83,63 +82,39 @@ class Build
   # been built as a branch
   def query_pull_requests
     # This line is where we want to add :accept => 'application/vnd.github.shadow-cat-preview+json' for draft PRs
-    pull_requests = github_query(@client) { @client.pull_requests(@repository, :state => 'open', :per_page => 50) }
+    pull_requests = github_query_all_pages(@client, @repository, 'pulls', :state => 'open')
 
     @pull_request_details = []
 
     pull_requests.each do |p|
-      issue = github_query(@client) { @client.issue(@repository, p.number) }
-
-      $logger.debug("Issue loaded: #{issue}")
-
-      notification_users = Set.new
-
-      notification_users << issue.assignee.login if issue.assignee
-
-      notification_users << p.user.login if p.user.login
-
-      aging_pull_requests_notify = true
-      aging_pull_requests_num_days = 7
-
-      # TODO: p.head.repo can be null if the fork repo is deleted.  Need to protect that here.
       if p.head.repo.nil?
         $logger.info("Skipping potential PR (#{p.number}): Forked repo is null (deleted?)")
-      else
-        begin
-          pb = PotentialBuild.new(@client, @token, p.head.repo.full_name, nil, p.head.sha, p.head.ref, p.head.user.login, nil, nil, p.number, p.base.repo.full_name, p.base.ref)
-          configured_notifications = pb.configuration.notification_recipients
-          unless configured_notifications.nil?
-            $logger.debug("Merging notifications user: #{configured_notifications}")
-            notification_users.merge(configured_notifications)
-          end
-
-          aging_pull_requests_notify = pb.configuration.aging_pull_requests_notification
-          aging_pull_requests_num_days = pb.configuration.aging_pull_requests_numdays
-
-          if p.head.repo.full_name == p.base.repo.full_name
-            $logger.info("Skipping pull-request originating from head repo: #{p.number}")
-          else
-            $logger.info("Found an external PR to add to potential_builds: #{p.number}")
-            @potential_builds << pb
-          end
-        rescue DecentCIKnownError => e
-          $logger.info("Skipping potential PR (#{p.number}): #{e}")
-        rescue => e
-          $logger.info("Skipping potential PR (#{p.number}): #{e} #{e.backtrace}")
-        end
+        next
       end
-      # TODO: Should this be here?
-      @pull_request_details << {
-        :id => p.number,
-        :creator => p.user.login,
-        :owner => (issue.assignee ? issue.assignee.login : nil),
-        :last_updated => issue.updated_at,
-        :repo => @repository,
-        :notification_users => notification_users,
-        :aging_pull_requests_notification => aging_pull_requests_notify,
-        :aging_pull_requests_numdays => aging_pull_requests_num_days
-      }
+
+      issue = github_query(@client) { @client.issue(@repository, p.number) }
+      $logger.debug("Issue loaded: #{issue}")
+      begin
+        pb = PotentialBuild.new(@client, @token, p.head.repo.full_name, nil, p.head.sha, p.head.ref, p.head.user.login, nil, nil, p.number, p.base.repo.full_name, p.base.ref) do |config|
+          @pull_request_details << pull_request_detail(p, issue, config)
+        end
+
+        if p.head.repo.full_name == p.base.repo.full_name
+          $logger.info("Skipping pull-request originating from head repo: #{p.number}")
+        else
+          $logger.info("Found an external PR to add to potential_builds: #{p.number}")
+          @potential_builds << pb
+        end
+      rescue DecentCIKnownError => e
+        $logger.info("Skipping potential PR (#{p.number}): #{e}")
+      rescue => e
+        $logger.info("Skipping potential PR (#{p.number}): #{e} #{e.backtrace}")
+      end
     end
+  end
+
+  def post_pull_request_reminders(test_mode)
+    @pull_request_details.each { |detail| post_pull_request_reminder(detail, test_mode) }
   end
 
   def get_regression_base(t_potential_build)
@@ -182,7 +157,7 @@ machine_ip: #{Socket.ip_address_list.find { |ai| ai.ipv4? && !ai.ipv4_loopback? 
 
       HEADER
 
-    response = github_query(@client) do
+    response = github_write(@client) do
       @client.create_contents(
         results_repo,
         "#{results_path}/#{dateprefix}-DailyTaskRun",
@@ -204,5 +179,45 @@ machine_ip: #{Socket.ip_address_list.find { |ai| ai.ipv4? && !ai.ipv4_loopback? 
       s << [p.configuration.repository, p.configuration.results_repository, p.configuration.results_path] unless p.pull_request?
     end
     s
+  end
+
+  private
+
+  def post_pull_request_reminder(detail, test_mode)
+    return unless detail[:aging_pull_requests_notification].to_s.strip.casecmp('true').zero?
+
+    threshold = detail[:aging_pull_requests_numdays].to_s.strip
+    unless /\A[0-9]+\z/.match?(threshold)
+      $logger.warn("Skipping reminder for PR ##{detail[:id]}: invalid aging_pull_requests_numdays #{threshold.inspect}")
+      return
+    end
+
+    days = (DateTime.now - DateTime.parse(detail[:last_updated].to_s)).round
+    return if days < threshold.to_i
+
+    mentions = detail[:notification_users].map { |user| "@#{user}" }
+    message = (mentions << "it has been #{days} days since this pull request was last updated.").join(' ')
+    $logger.info("Reminder for PR ##{detail[:id]}: #{message}")
+    github_write(@client) { @client.add_comment(detail[:repo], detail[:id], message) } unless test_mode
+  rescue => e
+    $logger.error("Unable to post reminder for PR ##{detail[:id]}: #{e}")
+  end
+
+  def pull_request_detail(pull_request, issue, config)
+    owner = issue.assignee&.login
+    creator = pull_request.user.login
+    notification_users = Set.new([owner, creator].compact)
+    notification_users.merge(config.notification_recipients) if config.notification_recipients
+
+    {
+      :id => pull_request.number,
+      :creator => creator,
+      :owner => owner,
+      :last_updated => issue.updated_at,
+      :repo => @repository,
+      :notification_users => notification_users,
+      :aging_pull_requests_notification => config.aging_pull_requests_notification,
+      :aging_pull_requests_numdays => config.aging_pull_requests_numdays
+    }
   end
 end
