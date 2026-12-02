@@ -33,7 +33,9 @@ module Configuration
     begin
       content = @client.content(this_location, :path => name, :ref => this_ref)
       contents = content.content
-      return_value = YAML.load(Base64.decode64(contents.to_s))
+      return nil if contents.nil?
+
+      return_value = YAML.load(Base64.decode64(contents))
     rescue Psych::SyntaxError, SyntaxError => e
       raise "#{e.message} while parsing #{name}@#{this_ref}"
     rescue => e
@@ -44,10 +46,11 @@ module Configuration
         return_value = YAML.load_file(path)
       else
         $logger.debug("yaml file does not exist: #{path}")
-        return_value = nil
+        return nil
       end
     end
-    return_value
+    # An empty YAML document is a readable configuration with no overrides.
+    return_value.nil? ? {} : return_value
   end
 
   def symbolize(obj)
@@ -293,8 +296,13 @@ module Configuration
     result_yaml = symbolize(result_yaml)
     $logger.debug("Final merged configuration: #{result_yaml}")
 
-    # create a configuration struct from the yaml data and escape early if there aren't any compilers
     configuration = OpenStruct.new(result_yaml)
+    configuration.aging_pull_requests_notification = true if configuration.aging_pull_requests_notification.nil?
+    configuration.aging_pull_requests_numdays = 7 if configuration.aging_pull_requests_numdays.nil?
+
+    # PR reminders need the complete project settings, even if this runner cannot build the PR.
+    yield configuration if block_given? && !valid_yamls.empty? && valid_yamls.none?(&:nil?)
+
     raise 'No compilers defined' if configuration.compilers.nil?
 
     # loop over all compilers and fill in defaults and check for erroneous conditions
@@ -302,10 +310,6 @@ module Configuration
       $logger.debug("Working on compiler: #{compiler[:name]}")
       setup_single_compiler(compiler, is_release)
     end
-
-    # do final touchups on the configuration
-    configuration.aging_pull_requests_notification = true if configuration.aging_pull_requests_notification.nil?
-    configuration.aging_pull_requests_numdays = 7 if configuration.aging_pull_requests_numdays.nil?
 
     configuration
   end

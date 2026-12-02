@@ -217,15 +217,6 @@ class DummyClient2
 end
 
 class DummyConfiguration
-  def notification_recipients
-    []
-  end
-  def aging_pull_requests_notification
-    false
-  end
-  def aging_pull_requests_numdays
-    14
-  end
   def regression_baseline_branch
     nil  # a different name here would allow a branch to target a different baseline
   end
@@ -285,13 +276,79 @@ describe 'Build Testing' do
     end
   end
   context 'when calling query_pull_requests' do
-    it 'should include PRs that are valid and new' do
-      allow(Octokit::Client).to receive(:new).and_return(DummyClient2.new)
-      allow(PotentialBuild).to receive(:new).and_return(DummyPotentialBuild.new('dummy'))
-      b = Build.new('abcdef', 'spec/resources', 10)
-      expect(b.client.pull_requests('', 1).length).to eql 4
-      b.query_pull_requests
-      expect(b.potential_builds.length).to eql 1 # only 1 is valid and from a remote repo
+    let(:client) { DummyClient2.new }
+    let(:build) { Build.new('abcdef', 'origin', 10) }
+    let(:settings) { { 'compilers' => [] } }
+    let(:files) { { '.decent_ci.yaml' => YAML.dump(settings) } }
+
+    before do
+      allow(Octokit::Client).to receive(:new).and_return(client)
+      allow_any_instance_of(PotentialBuild).to receive(:establish_os_characteristics).and_return([nil, 'Linux', 'test'])
+      allow(client).to receive(:repo) { |name| double(:name => name) }
+      allow(client).to receive(:content) do |_repo, options|
+        if options[:path] == '.'
+          files.keys.map { |name| double(:name => name) }
+        else
+          yaml = files.fetch(options[:path])
+          raise IOError, 'Unavailable configuration' if yaml.nil?
+          double(:content => Base64.strict_encode64(yaml))
+        end
+      end
+    end
+
+    it 'builds only valid external PRs and uses the default reminder for both internal and external PRs' do
+      build.query_pull_requests
+      expect(build.potential_builds.map(&:repository)).to eq(['external'])
+      expect(build.pull_request_details.map { |d| d[:id] }).to eq([1, 2])
+      expect(build.pull_request_details).to all(include(:aging_pull_requests_notification => true, :aging_pull_requests_numdays => 7))
+    end
+
+    context 'when the requested compiler is unavailable' do
+      let(:settings) do
+        {
+          'compilers' => [{ 'name' => 'gcc', 'version' => '13.2' }],
+          'notification_recipients' => ['maintainer'],
+          'aging_pull_requests_numdays' => 28
+        }
+      end
+
+      before do
+        allow_any_instance_of(PotentialBuild).to receive(:setup_single_compiler).and_raise(CannotMatchCompiler)
+      end
+
+      it 'keeps the configured threshold and recipients' do
+        build.query_pull_requests
+        expect(build.potential_builds).to be_empty
+        expect(build.pull_request_details.map { |d| d[:id] }).to eq([1, 2])
+        expect(build.pull_request_details).to all(include(:aging_pull_requests_notification => true, :aging_pull_requests_numdays => 28,
+                                                          :notification_users => include('maintainer')))
+      end
+
+      it 'honors an opt-out from the platform configuration' do
+        files['.decent_ci-Linux.yaml'] = 'aging_pull_requests_notification: false'
+        build.query_pull_requests
+        expect(build.pull_request_details.map { |d| d[:id] }).to eq([1, 2])
+        expect(build.pull_request_details).to all(include(:aging_pull_requests_notification => false))
+      end
+    end
+
+    it 'skips reminders when a listed configuration file cannot be read' do
+      files['.decent_ci-Linux.yaml'] = nil
+      build.query_pull_requests
+      expect(build.pull_request_details).to be_empty
+    end
+
+    it 'keeps the base threshold when a platform file has no overrides' do
+      settings['aging_pull_requests_numdays'] = 28
+      files['.decent_ci-Linux.yaml'] = '# No overrides'
+      build.query_pull_requests
+      expect(build.pull_request_details.map { |d| d[:aging_pull_requests_numdays] }).to eq([28, 28])
+    end
+
+    it 'skips reminders when the PR head has no configuration' do
+      files.clear
+      build.query_pull_requests
+      expect(build.pull_request_details).to be_empty
     end
   end
   context 'when calling get_regression_base' do

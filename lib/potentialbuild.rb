@@ -34,9 +34,9 @@ class PotentialBuild
   attr_accessor :test_run, :failure
 
   def initialize(client, token, repository, tag_name, commit_sha, branch_name, author, release_url, release_assets, # rubocop:disable Metrics/ParameterLists
-                 pull_id, pr_base_repository, pr_base_ref)
+                 pull_id, pr_base_repository, pr_base_ref, &on_configuration_loaded)
     @client = client
-    @config = load_configuration(repository, (tag_name.nil? ? commit_sha : tag_name), !release_url.nil?)
+    @config = load_configuration(repository, (tag_name.nil? ? commit_sha : tag_name), !release_url.nil?, &on_configuration_loaded)
     @config.repository_name = github_query(@client) { @client.repo(repository).name }
     @config.repository = repository
     @config.token = token
