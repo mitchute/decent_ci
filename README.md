@@ -6,7 +6,7 @@ decent_ci
 [![Coverage Status](https://coveralls.io/repos/github/Myoldmopar/decent_ci/badge.svg?branch=master)](https://coveralls.io/github/Myoldmopar/decent_ci?branch=master)
 [![Maintainability](https://api.codeclimate.com/v1/badges/2ec29367c38e431d4b8a/maintainability)](https://codeclimate.com/github/Myoldmopar/decent_ci/maintainability)
 
-Forked from https://github.com/lefticus/decent_ci, tailored to [EnergyPlus ](https://github.com/NREL/EnergyPlus) specific needs.  If you are using this fork of it for anything other than EnergyPlus, please be aware we are not guaranteeing anything stable here.
+Forked from https://github.com/lefticus/decent_ci, tailored to [EnergyPlus ](https://github.com/NatLabRockies/EnergyPlus) specific needs.  If you are using this fork of it for anything other than EnergyPlus, please be aware we are not guaranteeing anything stable here.
 
 Decent CI is a decentralized continuous integration system for cmake based projects designed for use with github.
 
@@ -63,7 +63,7 @@ cd ~
 mkdir ~/ci
 git clone https://gist.github.com/c51580a92556ef344216c22ec390aa31.git ci_script
 cd ci_script
-ruby run_ci.rb ~/ci <AWS_STUFF> <true/false test mode> <GH_TOKEN> NREL/EnergyPlus
+ruby run_ci.rb ~/ci <AWS_STUFF> <true/false test mode> <GH_TOKEN> NatLabRockies/EnergyPlus
 ```
 
 # Documentation

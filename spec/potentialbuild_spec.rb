@@ -37,7 +37,7 @@ describe 'PotentialBuild Testing' do
       PotentialBuild.new(client, token, repo, tag_name, commit_sha, branch_name, author, release_url, release_assets, pull_id, pr_base_repo, pr_base_ref)
     end
   end
-  context 'when a results-file write loses its reply' do
+  context 'when publishing build results' do
     let(:client) { Octokit::Client.new(:access_token => 'abc') }
     let(:build) { PotentialBuild.new(client, '', 'spec/resources', nil, 'abc', 'feature', 'author', nil, nil, nil, nil, nil) }
     let(:compiler) { build.compilers.first }
@@ -81,6 +81,44 @@ describe 'PotentialBuild Testing' do
       expect { build.post_results(compiler, true) }.to raise_error(EOFError)
       expect(client).not_to receive(:update_contents)
       expect { build.post_results(compiler, false) }.to raise_error(/no prior results document sha/)
+    end
+
+    context 'with commit statuses enabled' do
+      before do
+        build.configuration.post_results_status = true
+        allow(client).to receive(:create_contents).and_return(double(:content => double(:sha => 'pending-sha')))
+        allow(client).to receive(:update_contents).and_return(double(:content => double(:sha => 'final-sha')))
+      end
+
+      it 'keeps the claim and finalizes results after GitHub rejects the status' do
+        expect(client).to receive(:create_status).with('spec/resources', 'abc', 'pending', anything).once.and_raise(Octokit::NotFound)
+        expect(client).to receive(:create_status).with('spec/resources', 'abc', 'failure', anything).once.and_raise(Octokit::NotFound)
+        build.post_results(compiler, true)
+        build.post_results(compiler, false)
+        expect(client).to have_received(:update_contents).with('org/results', anything, anything, 'pending-sha', anything).once
+      end
+
+      it 'retries only the final notification if a lost reply left the context pending' do
+        allow(client).to receive(:create_status).with(anything, anything, 'pending', anything)
+        build.post_results(compiler, true)
+        expect(client).to receive(:create_status).with(anything, anything, 'failure', anything).ordered.and_raise(EOFError)
+        status = double(:state => 'pending', :context => build.device_id(compiler))
+        expect(build).to receive(:github_query_all_pages).with(client, 'spec/resources', 'commits/abc/statuses').ordered.and_return([status])
+        expect(client).to receive(:create_status).with(anything, anything, 'failure', anything).ordered
+        build.post_results(compiler, false)
+        expect(client).to have_received(:update_contents).once
+      end
+
+      it 'does not duplicate an accepted final status after a lost reply' do
+        allow(client).to receive(:create_status).with(anything, anything, 'pending', anything)
+        build.post_results(compiler, true)
+        expect(client).to receive(:create_status).with(anything, anything, 'failure', anything).once do |_, _, state, options|
+          allow(build).to receive(:github_query_all_pages).and_return([OpenStruct.new(options.merge(:state => state))])
+          raise EOFError
+        end
+        build.post_results(compiler, false)
+        expect(client).to have_received(:update_contents).once
+      end
     end
   end
   context 'when calling checkout' do

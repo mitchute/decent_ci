@@ -904,6 +904,7 @@ class PotentialBuild
 
     else
       @results_document_sha = publish_results_file(compiler, pending, json_document)
+      publish_commit_status(compiler, github_status, github_status_message) if @commit_sha && @config.post_results_status
 
       if !pending && @config.post_results_comment
         if !@commit_sha.nil? && @repository == @config.repository
@@ -912,21 +913,38 @@ class PotentialBuild
           github_write(@client) { @client.add_comment(@config.repository, @pull_id, github_document) }
         end
       end
-
-      if !@commit_sha.nil? && @config.post_results_status
-        github_write(@client) do
-          @client.create_status(
-            @pull_request_base_repository || @config.repository,
-            @commit_sha,
-            github_status,
-            :context => device_id(compiler), :target_url => "#{@config.results_base_url}/#{build_base_name compiler}.html", :description => github_status_message
-          )
-        end
-      end
     end
   end
 
   private
+
+  def publish_commit_status(compiler, state, description)
+    repo = @pull_request_base_repository || @config.repository
+    options = {
+      :context => device_id(compiler),
+      :target_url => "#{@config.results_base_url}/#{build_base_name compiler}.html",
+      :description => description
+    }
+    write = -> { github_write(@client) { @client.create_status(repo, @commit_sha, state, options) } }
+    begin
+      write.call
+    rescue => e
+      # A lost reply can mean GitHub accepted the POST. Only retry a final status
+      # after checking the latest status in this context.
+      raise if state == 'pending' || !(transient_github_error?(e) || e.is_a?(Octokit::ServerError))
+
+      statuses = github_query_all_pages(@client, repo, "commits/#{@commit_sha}/statuses")
+      latest = statuses.find { |status| options[:context].casecmp?(status.context) }
+      if latest && latest.state != 'pending'
+        return if latest.state == state && latest.target_url == options[:target_url] && latest.description == description
+
+        raise
+      end
+      write.call
+    end
+  rescue => e
+    $logger.warn("Commit status failed: POST /repos/#{repo}/statuses/#{@commit_sha} #{JSON.generate(options.merge(:state => state))} (#{e.class}: #{e})")
+  end
 
   def publish_results_file(compiler, pending, document)
     name = "#{@dateprefix}-#{results_file_name compiler}"

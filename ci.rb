@@ -229,9 +229,6 @@ did_any_builds = false
           p.test_run = test_mode
 
           if p.needs_run compiler
-            did_any_builds = true
-
-            $logger.info "Beginning build for #{compiler[:name]} - #{p.descriptive_string}"
             p.post_results compiler, true
             begin
 
@@ -264,10 +261,13 @@ did_any_builds = false
                   FileUtils.rm_rf(regression_base.this_src_dir)
                 end
                 $logger.info "Beginning regression baseline (#{regression_base.descriptive_string}) build and test for #{compiler[:name]} - #{p.descriptive_string}"
+                did_any_builds = true
                 regression_base.do_test compiler, nil
               end
 
               # Now we have a built branch and baseline if applicable, time to run tests and push results.
+              $logger.info "Beginning build for #{compiler[:name]} - #{p.descriptive_string}"
+              did_any_builds = true
               p.do_test compiler, regression_base
               p.do_coverage compiler
               p.do_upload compiler
@@ -286,7 +286,7 @@ did_any_builds = false
             p.post_results compiler, false
 
           else
-            $logger.info "Skipping build, already completed, for #{compiler[:name]} #{p.descriptive_string}"
+            $logger.info "Skipping build, results already claimed or completed, for #{compiler[:name]} #{p.descriptive_string}"
           end
         rescue => e
           $logger.error "Error creating build: #{compiler} #{p.descriptive_string}: #{e} #{e.backtrace}"
@@ -302,7 +302,7 @@ did_any_builds = false
 }
 
 if did_any_builds
-  $logger.info "Execution completed, since builds were run we wont sleep}"
+  $logger.info "Builds ran, starting the next scan without a delay"
 else
   $logger.info "No builds were run, sleeping for #{options[:delay_after_run]}"
   sleep(options[:delay_after_run])
