@@ -132,34 +132,24 @@ class PotentialBuild
   end
 
   def checkout(src_dir)
-    # TODO: update this to be a merge, not just a checkout of the pull request branch
-    FileUtils.mkdir_p src_dir
+    repository = pull_request? ? @pull_request_base_repository : @repository
+    revision = @commit_sha
+    revision = pull_request? ? "refs/pull/#{@pull_id}/head" : @refspec if revision.to_s.empty?
+    return false if revision.to_s.empty?
 
-    if @pull_id.nil?
-      $logger.info("Checking out branch \"#{@refspec}\"")
-      _, _, result = run_scripts(
-        @config,
-        [
-          "cd #{src_dir} && git init",
-          "cd #{src_dir} && git pull https://#{@config.token}@github.com/#{@repository} \"#{@refspec}\""
-        ]
-      )
-
-      success = !@commit_sha.nil? && @commit_sha != '' && result.zero?
-      _, _, result = run_scripts(@config, ["cd #{src_dir} && git checkout #{@commit_sha}"]) if success
-    else
-      $logger.info("Checking out PR \"#{@pull_id}\"")
-      _, _, result = run_scripts(
-        @config,
-        [
-          "cd #{src_dir} && git init",
-          "cd #{src_dir} && git pull https://#{@config.token}@github.com/#{@pull_request_base_repository} refs/pull/#{@pull_id}/head",
-          "cd #{src_dir} && git checkout FETCH_HEAD"
-        ]
-      )
+    $logger.info("Checking out #{repository} at #{revision} (depth 1)")
+    FileUtils.mkdir_p(src_dir)
+    git = ['git', '-C', src_dir]
+    url = "https://#{@config.token}@github.com/#{repository}"
+    commands = [
+      git + ['init'],
+      git + ['fetch', '--depth=1', '--no-tags', '--', url, revision],
+      git + ['checkout', '--detach', 'FETCH_HEAD']
+    ]
+    commands.all? do |command|
+      _, _, result = run_scripts(@config, [command])
+      result.zero?
     end
-
-    result.zero?
   end
 
   def configuration
@@ -286,11 +276,11 @@ class PotentialBuild
     src_dir = this_src_dir
     build_dir = this_build_dir
     start_time = Time.now
-    checkout_succeeded = checkout src_dir
-    # TODO: Abort if checkout did not succeed...
+    raise "Checkout failed for #{descriptive_string}" unless checkout(src_dir)
+
     this_device_id = device_id compiler
     args = CMakeBuildArgs.new(compiler[:build_type], this_device_id, is_release)
-    cmake_build compiler, src_dir, build_dir, this_regression_dir, regression_baseline, args if checkout_succeeded
+    cmake_build compiler, src_dir, build_dir, this_regression_dir, regression_baseline, args
     @build_time = 0 if @build_time.nil?
     @build_time += (Time.now - start_time)
     # TODO: Should we return true here?

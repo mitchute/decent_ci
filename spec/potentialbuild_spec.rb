@@ -122,24 +122,75 @@ describe 'PotentialBuild Testing' do
     end
   end
   context 'when calling checkout' do
+    let(:client) { Octokit::Client.new(:access_token => 'abc') }
+    let(:pull_id) { nil }
+    let(:base_repository) { nil }
+    let(:tag) { nil }
+    let(:revision) { @scheduled_sha }
+    let(:build) { PotentialBuild.new(client, '', 'spec/resources', tag, revision, 'feature', 'author', nil, nil, pull_id, base_repository, nil) }
+
+    def git(dir, *args)
+      output, status = Open3.capture2e('git', '-C', dir, *args)
+      raise output unless status.success?
+
+      output.strip
+    end
+
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @src = File.join(dir, 'source checkout')
+        FileUtils.mkdir_p(@src)
+        git(dir, 'init')
+        git(dir, 'checkout', '-b', 'feature')
+        %w[parent scheduled newer].each do |message|
+          git(dir, '-c', 'user.name=CI', '-c', 'user.email=ci@example.org', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message)
+          @scheduled_sha = git(dir, 'rev-parse', 'HEAD') if message == 'scheduled'
+        end
+        git(dir, 'update-ref', 'refs/pull/1/head', 'HEAD')
+        git(dir, 'tag', 'v1', @scheduled_sha)
+        git(@src, 'init')
+        git(@src, 'config', 'protocol.https.allow', 'never')
+        git(@src, 'config', "url.file://#{dir}.insteadOf", "https://@github.com/#{base_repository || 'spec/resources'}")
+        example.run
+      end
+    end
+
     before do
-      expect_any_instance_of(ResultsProcessor).to receive(:run_scripts).with(anything, instance_of(Array)).and_return(['stdout', 'stderr', 0])
+      allow(client).to receive(:content).and_return([PotentialBuildNamedDummy.new('.decent_ci.yaml')])
+      allow(client).to receive(:repo).and_return(PotentialBuildDummyRepo.new)
     end
-    it 'should succeed' do
-      allow_any_instance_of(Octokit::Client).to receive(:content).and_return([PotentialBuildNamedDummy.new('.decent_ci.yaml')])
-      allow_any_instance_of(Octokit::Client).to receive(:repo).and_return(PotentialBuildDummyRepo.new)
-      client = Octokit::Client.new(:access_token => 'abc')
-      p = PotentialBuild.new(client, '', 'spec/resources', '', '', '', '', '', '', nil, '', '')
-      src_dir = Dir.mktmpdir
-      expect(p.checkout(src_dir)).to be_truthy
+
+    shared_examples 'a shallow checkout of the scheduled commit' do
+      it 'checks out the scheduled revision with one commit of history' do
+        expect(build.checkout(@src)).to be(true)
+        expect(git(@src, 'rev-parse', 'HEAD')).to eq(@scheduled_sha)
+        expect(git(@src, 'rev-parse', '--is-shallow-repository')).to eq('true')
+        expect(git(@src, 'rev-list', '--count', 'HEAD')).to eq('1')
+      end
     end
-    it 'should succeed for a pull request' do
-      allow_any_instance_of(Octokit::Client).to receive(:content).and_return([PotentialBuildNamedDummy.new('.decent_ci.yaml')])
-      allow_any_instance_of(Octokit::Client).to receive(:repo).and_return(PotentialBuildDummyRepo.new)
-      client = Octokit::Client.new(:access_token => 'abc')
-      p = PotentialBuild.new(client, '', 'spec/resources', '', '', '', '', '', '', 1, '', '')
-      src_dir = Dir.mktmpdir
-      expect(p.checkout(src_dir)).to be_truthy
+
+    include_examples 'a shallow checkout of the scheduled commit'
+
+    context 'when the pull request head has advanced' do
+      let(:pull_id) { 1 }
+      let(:base_repository) { 'upstream/project' }
+      include_examples 'a shallow checkout of the scheduled commit'
+    end
+
+    context 'when a release supplies only its tag' do
+      let(:tag) { 'v1' }
+      let(:revision) { nil }
+      include_examples 'a shallow checkout of the scheduled commit'
+    end
+
+    context 'when the scheduled commit is unavailable' do
+      let(:revision) { 'a' * 40 }
+
+      it 'fails the build before running CMake' do
+        allow(build).to receive(:this_src_dir).and_return(@src)
+        expect(build).not_to receive(:cmake_build)
+        expect { build.do_test({}, nil) }.to raise_error(/Checkout failed/)
+      end
     end
   end
   context 'when calling do_coverage' do

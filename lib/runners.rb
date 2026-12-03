@@ -26,7 +26,7 @@ module Runners
     if this_config.os == 'Windows' || this_config.os == 'MacOS'
       # :nocov: Not testing on Windows
       $logger.debug 'Unable to set timeout for process execution on windows, and Mac acts funny'
-      stdout, stderr, result = Open3.capture3(env, cmd)
+      stdout, stderr, result = Open3.capture3(env, *Array(cmd))
       # :nocov:
     else
       # allow up to 6 hours
@@ -52,7 +52,7 @@ module Runners
   def run_with_timeout(env, command, timeout = 60 * 60 * 4, tick = 2)
     begin
       # Start task in another thread, which spawns a process
-      stdin, stdout, stderr, thread = Open3.popen3(env, command)
+      stdin, stdout, stderr, thread = Open3.popen3(env, *Array(command))
       # Start watching the original running thread and watching output
       out, err = monitor_thread_state(timeout, thread, tick, stdout, stderr)
     ensure
